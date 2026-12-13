@@ -152,6 +152,35 @@ class Editor implements RequestDispatcher {
   var _isImplicitTransaction = false;
   CommandTransaction? _transaction;
 
+  /// Whether the next transaction comes from outside the editor (see [executeKept]).
+  var _keepNext = false;
+
+  /// Whether [undo] has anything to take back: a transaction made in the editor, not a kept one
+  /// (see [executeKept]).
+  bool get canUndo => _history.any((transaction) => !transaction.isKept);
+
+  /// Runs [requests] as a change from outside the editor, such as the same document changed
+  /// somewhere else and merged in.
+  ///
+  /// The change stays in the history, so [undo] replays it, but it's never undone on its own:
+  /// [undo] takes back the latest change made in the editor and keeps this one. It never merges
+  /// with the transactions around it, and it clears [future], since a redone change could no
+  /// longer apply on top of it.
+  ///
+  /// [undo] replays a kept change after taking back an earlier one, so its commands must apply
+  /// to a document where that earlier change never happened: skip what they no longer find.
+  void executeKept(List<EditRequest> requests) {
+    if (_isInTransaction || _activeCommandCount > 0) {
+      throw StateError("A kept change can't run inside another transaction");
+    }
+    _keepNext = true;
+    try {
+      execute(requests);
+    } finally {
+      _keepNext = false;
+    }
+  }
+
   /// Whether the editor is currently running reactions for the current transaction.
   var _isReacting = false;
 
@@ -175,7 +204,7 @@ class Editor implements RequestDispatcher {
     editorEditsLog.info("Starting transaction");
     _isInTransaction = true;
     _activeChangeList = <EditEvent>[];
-    _transaction = CommandTransaction([], clock.now());
+    _transaction = CommandTransaction([], clock.now())..isKept = _keepNext;
 
     _onTransactionStart();
   }
@@ -194,7 +223,13 @@ class Editor implements RequestDispatcher {
     );
 
     if (_transaction!.commands.isNotEmpty && isHistoryEnabled) {
-      if (_history.isEmpty) {
+      if (_transaction!.isKept || (_history.isNotEmpty && _history.last.isKept)) {
+        // A kept change stands alone, and nothing merges into it (see [executeKept]).
+        _history.add(_transaction!);
+        if (_transaction!.isKept) {
+          _future.clear();
+        }
+      } else if (_history.isEmpty) {
         // Add this transaction onto the history stack.
         _history.add(_transaction!);
       } else {
@@ -391,9 +426,19 @@ class Editor implements RequestDispatcher {
     }
     editorEditsLog.finer("---");
 
-    // Move the latest command from the history to the future.
-    final transactionToUndo = _history.removeLast();
-    _future.add(transactionToUndo);
+    // Move the latest command made in the editor from the history to the future. Kept changes
+    // (see [executeKept]) stay, and are replayed below. A change taken back from under a kept
+    // one can't be redone: it would land on top of the kept change, out of its order.
+    final undoAt = _history.lastIndexWhere((transaction) => !transaction.isKept);
+    if (undoAt < 0) {
+      return;
+    }
+    final transactionToUndo = _history.removeAt(undoAt);
+    if (undoAt < _history.length) {
+      _future.clear();
+    } else {
+      _future.add(transactionToUndo);
+    }
     editorEditsLog.finer("The commands being undone are:");
     for (final command in transactionToUndo.commands) {
       editorEditsLog.finer("  - ${command.runtimeType}: ${command.describe()}");
@@ -679,6 +724,10 @@ class CommandTransaction {
 
   final DateTime firstChangeTime;
   DateTime lastChangeTime;
+
+  /// Whether this transaction came from outside the editor, and is never undone on its own
+  /// (see [Editor.executeKept]).
+  bool isKept = false;
 }
 
 /// An implementation of [CommandExecutor], designed for [Editor].
