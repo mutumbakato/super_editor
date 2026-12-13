@@ -783,11 +783,15 @@ class _SingleColumnDocumentLayoutState extends State<SingleColumnDocumentLayout>
           presenter: widget.presenter,
           watchNode: componentViewModel.nodeId,
           builder: (context, newComponentViewModel) {
-            // Converts the component view model into a widget.
-            return _Component(
-              componentBuilders: widget.componentBuilders,
-              componentKey: componentKey,
-              componentViewModel: newComponentViewModel,
+            // Converts the component view model into a widget. Each component paints into
+            // its own layer, so a change to one node (a keystroke, the caret blinking)
+            // repaints that node, not every node in the document.
+            return RepaintBoundary(
+              child: _Component(
+                componentBuilders: widget.componentBuilders,
+                componentKey: componentKey,
+                componentViewModel: newComponentViewModel,
+              ),
             );
           },
         ),

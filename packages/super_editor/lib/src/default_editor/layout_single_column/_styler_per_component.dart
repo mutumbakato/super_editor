@@ -20,16 +20,23 @@ class SingleColumnLayoutCustomComponentStyler extends SingleColumnLayoutStylePha
   @override
   SingleColumnLayoutViewModel style(Document document, SingleColumnLayoutViewModel viewModel) {
     editorStyleLog.info("(Re)calculating custom component styles view model for document layout");
-    return SingleColumnLayoutViewModel(
+    _memo.begin();
+    final styled = SingleColumnLayoutViewModel(
       padding: viewModel.padding,
       componentViewModels: [
         for (final previousViewModel in viewModel.componentViewModels)
-          _applyLayoutStyles(
-            document.getNodeById(previousViewModel.nodeId)!,
-            previousViewModel.copy(),
-          ),
+          _styleOne(document.getNodeById(previousViewModel.nodeId)!, previousViewModel),
       ],
     );
+    _memo.end();
+    return styled;
+  }
+
+  /// A node's own metadata is all this phase reads.
+  final _memo = ComponentStyleMemo();
+
+  SingleColumnLayoutComponentViewModel _styleOne(DocumentNode node, SingleColumnLayoutComponentViewModel input) {
+    return _memo.style(input, [node], () => _applyLayoutStyles(node, input.copy()));
   }
 
   SingleColumnLayoutComponentViewModel _applyLayoutStyles(

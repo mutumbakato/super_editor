@@ -40,6 +40,7 @@ class SingleColumnLayoutSelectionStyler extends SingleColumnLayoutStylePhase {
     }
 
     _selectionStyles = selectionStyles;
+    _memo.clear();
     markDirty();
   }
 
@@ -50,6 +51,7 @@ class SingleColumnLayoutSelectionStyler extends SingleColumnLayoutStylePhase {
     }
 
     _selectedTextColorStrategy = strategy;
+    _memo.clear();
     markDirty();
   }
 
@@ -64,27 +66,19 @@ class SingleColumnLayoutSelectionStyler extends SingleColumnLayoutStylePhase {
     markDirty();
   }
 
+  /// A node is styled again when its own part of the selection changed (or it did).
+  final _memo = ComponentStyleMemo();
+
   @override
   SingleColumnLayoutViewModel style(Document document, SingleColumnLayoutViewModel viewModel) {
     editorStyleLog
       ..info("(Re)calculating selection view model for document layout")
       ..fine("Applying selection to components: ${_selection.value}");
-    return SingleColumnLayoutViewModel(
-      padding: viewModel.padding,
-      componentViewModels: [
-        for (final previousViewModel in viewModel.componentViewModels) //
-          _applySelection(previousViewModel.copy()),
-      ],
-    );
-  }
-
-  SingleColumnLayoutComponentViewModel _applySelection(SingleColumnLayoutComponentViewModel viewModel) {
+    // The selected nodes, found once for the whole pass.
     final documentSelection = _selection.value;
-    final node = _document.getNodeById(viewModel.nodeId)!;
-
-    DocumentNodeSelection? nodeSelection;
+    var selectedNodes = const <DocumentNode>[];
+    var selectedIds = const <String>{};
     if (documentSelection != null) {
-      late List<DocumentNode> selectedNodes;
       try {
         selectedNodes = _document.getNodesInside(
           documentSelection.base,
@@ -101,10 +95,46 @@ class SingleColumnLayoutSelectionStyler extends SingleColumnLayoutStylePhase {
         //       into atomic transactions (#423)
         selectedNodes = [];
       }
-      nodeSelection =
-          _computeNodeSelection(documentSelection: documentSelection, selectedNodes: selectedNodes, node: node);
+      selectedIds = documentSelection.base.nodeId == documentSelection.extent.nodeId
+          ? {documentSelection.base.nodeId}
+          : {for (final n in selectedNodes) n.id};
     }
 
+    _memo.begin();
+    final styled = SingleColumnLayoutViewModel(
+      padding: viewModel.padding,
+      componentViewModels: [
+        for (final previousViewModel in viewModel.componentViewModels) //
+          _styleOne(previousViewModel, documentSelection, selectedNodes, selectedIds),
+      ],
+    );
+    _memo.end();
+    return styled;
+  }
+
+  SingleColumnLayoutComponentViewModel _styleOne(
+    SingleColumnLayoutComponentViewModel input,
+    DocumentSelection? documentSelection,
+    List<DocumentNode> selectedNodes,
+    Set<String> selectedIds,
+  ) {
+    final node = _document.getNodeById(input.nodeId)!;
+    final nodeSelection = selectedIds.contains(node.id)
+        ? _computeNodeSelection(documentSelection: documentSelection, selectedNodes: selectedNodes, node: node)
+        : null;
+    return _memo.style(
+      input,
+      // (A node selection's == leaves out which end it holds, so those are in the key too.)
+      [node, nodeSelection, nodeSelection?.isBase, nodeSelection?.isExtent, nodeSelection?.highlightWhenEmpty, _shouldDocumentShowCaret],
+      () => _applySelection(input.copy(), node, nodeSelection),
+    );
+  }
+
+  SingleColumnLayoutComponentViewModel _applySelection(
+    SingleColumnLayoutComponentViewModel viewModel,
+    DocumentNode node,
+    DocumentNodeSelection? nodeSelection,
+  ) {
     editorStyleLog.fine("Node selection (${node.id}): $nodeSelection");
     if (node is TextNode) {
       final textSelection = nodeSelection == null || nodeSelection.nodeSelection is! TextSelection

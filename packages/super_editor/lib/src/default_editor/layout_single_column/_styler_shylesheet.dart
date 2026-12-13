@@ -34,6 +34,7 @@ class SingleColumnStylesheetStyler extends SingleColumnLayoutStylePhase {
     }
 
     _stylesheet = newStylesheet;
+    _memo.clear();
     markDirty();
   }
 
@@ -62,21 +63,33 @@ class SingleColumnStylesheetStyler extends SingleColumnLayoutStylePhase {
     }
 
     _defaultTextStyle = newDefaultTextStyle;
+    _memo.clear();
     markDirty();
   }
 
+  /// Rules look at a node and the nodes beside it (`after`, `before`, first, last), so a
+  /// node is styled again when it or a node beside it changed.
+  final _memo = ComponentStyleMemo();
+
   @override
   SingleColumnLayoutViewModel style(Document document, SingleColumnLayoutViewModel viewModel) {
+    final components = viewModel.componentViewModels;
+    _memo.begin();
+    DocumentNode? above;
+    var node = components.isEmpty ? null : document.getNodeById(components.first.nodeId);
+    final styled = <SingleColumnLayoutComponentViewModel>[];
+    for (var i = 0; i < components.length; i += 1) {
+      final here = node!;
+      final below = i + 1 < components.length ? document.getNodeById(components[i + 1].nodeId) : null;
+      final input = components[i];
+      styled.add(_memo.style(input, [here, above, below], () => _styleComponent(document, here, input.copy())));
+      above = here;
+      node = below;
+    }
+    _memo.end();
     return SingleColumnLayoutViewModel(
       padding: _stylesheet.documentPadding ?? viewModel.padding,
-      componentViewModels: [
-        for (final componentViewModel in viewModel.componentViewModels)
-          _styleComponent(
-            document,
-            document.getNodeById(componentViewModel.nodeId)!,
-            componentViewModel.copy(),
-          ),
-      ],
+      componentViewModels: styled,
     );
   }
 

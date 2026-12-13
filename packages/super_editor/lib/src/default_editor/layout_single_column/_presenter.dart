@@ -4,6 +4,7 @@ import "package:material_ui/material_ui.dart";
 import "package:super_editor/src/core/document.dart";
 import "package:super_editor/src/core/document_layout.dart";
 import "package:super_editor/src/core/styles.dart";
+import "package:super_editor/src/default_editor/list_items.dart";
 import "package:super_editor/src/infrastructure/_logging.dart";
 
 /// Information that is provided to a [ComponentBuilder] to
@@ -39,7 +40,12 @@ class SingleColumnDocumentComponentContext {
 /// available via the [viewModel] property.
 ///
 /// When the [document] changes, the entire pipeline is re-run to produce
-/// a new [SingleColumnLayoutViewModel].
+/// a new [SingleColumnLayoutViewModel]. A node that is the same object as last
+/// time keeps its view model (nodes are immutable: a change replaces the node),
+/// so a keystroke builds one view model, not one per node. An ordered list
+/// item's number counts the list items above it, so a list item is also built
+/// again when anything in its run above it changed. [ComponentBuilder]s are
+/// expected to build from the node alone, apart from that.
 ///
 /// The output from each phase of the pipeline is cached so that when
 /// something other than the document changes, like the user's selection,
@@ -66,6 +72,9 @@ class SingleColumnLayoutPresenter {
   final List<ComponentBuilder> _componentBuilders;
   final List<SingleColumnLayoutStylePhase> _pipeline;
   final List<SingleColumnLayoutViewModel?> _phaseViewModels = [];
+
+  /// Each node's view model as last built, with the node and the node above it then.
+  var _built = <String, ({DocumentNode node, DocumentNode? above, SingleColumnLayoutComponentViewModel viewModel})>{};
   var _earliestDirtyPhase = 0;
 
   bool get isDirty => _earliestDirtyPhase < _pipeline.length;
@@ -162,19 +171,34 @@ class SingleColumnLayoutPresenter {
       // The document changed. All view models were invalidated. Create a
       // new base document view model.
       final viewModels = <SingleColumnLayoutComponentViewModel>[];
+      final built = <String, ({DocumentNode node, DocumentNode? above, SingleColumnLayoutComponentViewModel viewModel})>{};
+      DocumentNode? above;
+      // Whether a list item above, in the same run of list items, was built again.
+      var runChanged = false;
       for (final node in _document) {
-        SingleColumnLayoutComponentViewModel? viewModel;
-        for (final builder in _componentBuilders) {
-          viewModel = builder.createViewModel(_document, node);
-          if (viewModel != null) {
-            break;
+        final last = _built[node.id];
+        final listItem = node is ListItemNode;
+        final kept = last != null &&
+            identical(last.node, node) &&
+            (!listItem || (identical(last.above, above) && !runChanged));
+        SingleColumnLayoutComponentViewModel? viewModel = kept ? last.viewModel : null;
+        if (viewModel == null) {
+          for (final builder in _componentBuilders) {
+            viewModel = builder.createViewModel(_document, node);
+            if (viewModel != null) {
+              break;
+            }
           }
         }
         if (viewModel == null) {
           throw Exception("Couldn't find styler to create component for document node: ${node.runtimeType}");
         }
         viewModels.add(viewModel);
+        built[node.id] = (node: node, above: above, viewModel: viewModel);
+        runChanged = listItem && !kept;
+        above = node;
       }
+      _built = built;
 
       newViewModel = SingleColumnLayoutViewModel(
         componentViewModels: viewModels,
@@ -237,32 +261,28 @@ class SingleColumnLayoutPresenter {
       final newComponent = newViewModel.componentViewModels[i];
       final nodeId = newComponent.nodeId;
 
-      if (!nodeIdToComponentMap.containsKey(nodeId)) {
+      // (No log lines in this loop: it runs for every node on every change.)
+      final oldComponent = nodeIdToComponentMap[nodeId];
+      if (oldComponent == null) {
         // This component is new.
-        editorLayoutLog.fine("New component was added for node $nodeId");
         changeMap[nodeId] = 3;
         continue;
       }
 
       if (nodeIdToPreviousOrderMap[nodeId] != i) {
         // This component moved somewhere else. Mark this view model as changed.
-        editorLayoutLog.fine(
-            "Component for node $nodeId was at index ${nodeIdToPreviousOrderMap[nodeId]} but now it's at $i, marking the view model as changed");
         changeMap[nodeId] = 2;
         continue;
       }
 
-      if (nodeIdToComponentMap[nodeId] == newComponent) {
+      if (identical(oldComponent, newComponent) || oldComponent == newComponent) {
         // The component hasn't changed.
-        editorLayoutLog.fine("Component for node $nodeId didn't change at all");
         changeMap[nodeId] = 0;
         continue;
       }
 
-      if (nodeIdToComponentMap[nodeId].runtimeType == newComponent.runtimeType) {
+      if (oldComponent.runtimeType == newComponent.runtimeType) {
         // The component still exists, but it changed.
-        editorLayoutLog
-            .fine("Component for node $nodeId is the same runtime type, but changed content. Marking as changed.");
         changeMap[nodeId] = 1;
         continue;
       }
@@ -270,7 +290,6 @@ class SingleColumnLayoutPresenter {
       // The component has changed type, e.g., from an Image to a
       // Paragraph. This can happen as a result of deletions. Treat
       // this as a component removal.
-      editorLayoutLog.fine("Component for node $nodeId at index $i was removed");
       changeMap[nodeId] = -1;
     }
 
@@ -402,6 +421,56 @@ abstract class SingleColumnLayoutStylePhase {
 
   /// Styles a [SingleColumnLayoutViewModel] by adjusting the given viewModel.
   SingleColumnLayoutViewModel style(Document document, SingleColumnLayoutViewModel viewModel);
+}
+
+/// What a style phase styled each component into last time, so that a phase re-run
+/// for one changed node gives every other node back its last output (the same object,
+/// which the presenter and the layout then see as unchanged).
+///
+/// A component is styled again when its incoming view model isn't the same object
+/// as last time, or when its [key] differs: [DocumentNode]s in the key compare by
+/// identity, everything else by `==`. Call [clear] when something the phase styles
+/// from, outside the key, changes (its stylesheet, its colors).
+class ComponentStyleMemo {
+  var _last = <String, ({SingleColumnLayoutComponentViewModel input, List<Object?> key, SingleColumnLayoutComponentViewModel output})>{};
+  var _now = <String, ({SingleColumnLayoutComponentViewModel input, List<Object?> key, SingleColumnLayoutComponentViewModel output})>{};
+
+  /// Starts a pass over all components.
+  void begin() {
+    _now = {};
+  }
+
+  /// [input] styled by [restyle], or last time's output when nothing it's styled from changed.
+  SingleColumnLayoutComponentViewModel style(
+    SingleColumnLayoutComponentViewModel input,
+    List<Object?> key,
+    SingleColumnLayoutComponentViewModel Function() restyle,
+  ) {
+    final last = _last[input.nodeId];
+    final output = last != null && identical(last.input, input) && _sameKey(last.key, key) ? last.output : restyle();
+    _now[input.nodeId] = (input: input, key: key, output: output);
+    return output;
+  }
+
+  /// Ends the pass: what wasn't styled in it is forgotten.
+  void end() {
+    _last = _now;
+  }
+
+  /// Forgets every output, so the next pass styles every component.
+  void clear() {
+    _last = {};
+  }
+
+  static bool _sameKey(List<Object?> a, List<Object?> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i += 1) {
+      final x = a[i], y = b[i];
+      if (identical(x, y)) continue;
+      if (x is DocumentNode || y is DocumentNode || x != y) return false;
+    }
+    return true;
+  }
 }
 
 /// [AttributionStyleBuilder] that returns a default `TextStyle`, for
