@@ -40,6 +40,11 @@ import "package:super_editor/src/infrastructure/_logging.dart";
 /// as extension methods on top of [CommonEditorOperations] so that the
 /// rest of your editor can use those behaviors as if they were
 /// implemented within [CommonEditorOperations].
+/// The column a run of Up and Down presses keeps, per composer, with the selection it left: a
+/// selection changed any other way starts a new run. Kept outside [CommonEditorOperations],
+/// which the editor can make anew between presses.
+final _verticalGoals = Expando<({DocumentSelection selection, double x})>("verticalGoals");
+
 class CommonEditorOperations {
   /// Returns the [DocumentPosition] where the caret should sit after deleting
   /// the given [selection] from the given [document].
@@ -682,57 +687,8 @@ class CommonEditorOperations {
   /// [false] if the extent did not move and the selection did not change.
   bool moveCaretUp({
     bool expand = false,
-  }) {
-    if (composer.selection == null) {
-      return false;
-    }
-
-    final currentExtent = composer.selection!.extent;
-    final nodeId = currentExtent.nodeId;
-    final node = document.getNodeById(nodeId);
-    if (node == null) {
-      return false;
-    }
-    final extentComponent = documentLayoutResolver().getComponentByNodeId(nodeId);
-    if (extentComponent == null) {
-      return false;
-    }
-
-    var newExtentNodeId = nodeId;
-    NodePosition? newExtentNodePosition = extentComponent.movePositionUp(currentExtent.nodePosition);
-
-    if (newExtentNodePosition == null) {
-      // Move to next node
-      final nextNode = _getUpstreamSelectableNodeBefore(node);
-      if (nextNode != null) {
-        newExtentNodeId = nextNode.id;
-        final nextComponent = documentLayoutResolver().getComponentByNodeId(nextNode.id);
-        if (nextComponent == null) {
-          editorOpsLog.shout("Tried to obtain non-existent component by node id: $newExtentNodeId");
-          return false;
-        }
-        final offsetToMatch = extentComponent.getOffsetForPosition(currentExtent.nodePosition);
-        newExtentNodePosition = nextComponent.getEndPositionNearX(offsetToMatch.dx);
-      } else {
-        // We're at the top of the document. Move the cursor to the
-        // beginning of the current node.
-        newExtentNodePosition = extentComponent.getBeginningPosition();
-      }
-    }
-
-    final newExtent = DocumentPosition(
-      nodeId: newExtentNodeId,
-      nodePosition: newExtentNodePosition,
-    );
-
-    _updateSelectionExtent(
-      position: newExtent,
-      expandSelection: expand,
-      changeType: _selectionChangeTypeForPush(expand: expand),
-    );
-
-    return true;
-  }
+  }) =>
+      _moveCaretVertically(down: false, expand: expand);
 
   /// Moves the [DocumentComposer]'s selection extent position down,
   /// vertically, either by moving the selection extent down one line of
@@ -757,56 +713,89 @@ class CommonEditorOperations {
   /// [false] if the extent did not move and the selection did not change.
   bool moveCaretDown({
     bool expand = false,
-  }) {
-    if (composer.selection == null) {
+  }) =>
+      _moveCaretVertically(down: true, expand: expand);
+
+  /// Moves the selection extent one line up or down, keeping the column it started from (its
+  /// "goal x", in document coordinates) across a run of presses: a shorter line puts the caret
+  /// at its end, and the next longer one puts it back in the column. Lines are found by the
+  /// layout, so blocks drawn at different indents (list items, quotes, tasks) keep the column
+  /// too. Leaving the first line up goes to the start of the document's first node; leaving the
+  /// last line down goes to the end of its last node.
+  bool _moveCaretVertically({required bool down, required bool expand}) {
+    final selection = composer.selection;
+    if (selection == null) {
       return false;
     }
-
-    final currentExtent = composer.selection!.extent;
-    final nodeId = currentExtent.nodeId;
-    final node = document.getNodeById(nodeId);
-    if (node == null) {
+    final layout = documentLayoutResolver();
+    final extent = selection.extent;
+    final node = document.getNodeById(extent.nodeId);
+    final component = layout.getComponentByNodeId(extent.nodeId);
+    if (node == null || component == null) {
       return false;
     }
-    final extentComponent = documentLayoutResolver().getComponentByNodeId(nodeId);
-    if (extentComponent == null) {
-      return false;
-    }
+    final caret = layout.getRectForPosition(extent);
+    final kept = _verticalGoals[composer];
+    final goalX = kept != null && kept.selection == selection ? kept.x : caret?.left;
 
-    var newExtentNodeId = nodeId;
-    NodePosition? newExtentNodePosition = extentComponent.movePositionDown(currentExtent.nodePosition);
-
-    if (newExtentNodePosition == null) {
-      // Move to next node
-      final nextNode = _getDownstreamSelectableNodeAfter(node);
-      if (nextNode != null) {
-        newExtentNodeId = nextNode.id;
-        final nextComponent = documentLayoutResolver().getComponentByNodeId(nextNode.id);
+    String? targetId;
+    NodePosition? target;
+    final inNode = down ? component.movePositionDown(extent.nodePosition) : component.movePositionUp(extent.nodePosition);
+    if (inNode != null) {
+      targetId = node.id;
+      target = inNode;
+    } else {
+      final next = down ? _getDownstreamSelectableNodeAfter(node) : _getUpstreamSelectableNodeBefore(node);
+      if (next != null) {
+        final nextComponent = layout.getComponentByNodeId(next.id);
         if (nextComponent == null) {
-          editorOpsLog.shout("Tried to obtain non-existent component by node id: $newExtentNodeId");
+          editorOpsLog.shout("Tried to obtain non-existent component by node id: ${next.id}");
           return false;
         }
-        final offsetToMatch = extentComponent.getOffsetForPosition(currentExtent.nodePosition);
-        newExtentNodePosition = nextComponent.getBeginningPositionNearX(offsetToMatch.dx);
-      } else {
-        // We're at the bottom of the document. Move the cursor to the
-        // end of the current node.
-        newExtentNodePosition = extentComponent.getEndPosition();
+        targetId = next.id;
+        target = down ? nextComponent.getBeginningPosition() : nextComponent.getEndPosition();
       }
     }
 
-    final newExtent = DocumentPosition(
-      nodeId: newExtentNodeId,
-      nodePosition: newExtentNodePosition,
-    );
+    DocumentPosition newExtent;
+    if (targetId == null) {
+      // The first or last line: to the start or end of the document.
+      newExtent = DocumentPosition(nodeId: node.id, nodePosition: down ? component.getEndPosition() : component.getBeginningPosition());
+    } else {
+      newExtent = DocumentPosition(nodeId: targetId, nodePosition: target!);
+      final targetComponent = layout.getComponentByNodeId(targetId)!;
+      final line = layout.getRectForPosition(newExtent);
+      final origin = _componentOrigin(layout, targetComponent, targetId);
+      if (goalX != null && line != null && origin != null) {
+        // The target line, at the goal column.
+        final local = Offset(goalX, line.center.dy) - origin;
+        final hit = targetComponent.getPositionAtOffset(local);
+        if (hit != null) {
+          newExtent = DocumentPosition(nodeId: targetId, nodePosition: hit);
+        }
+      }
+    }
 
     _updateSelectionExtent(
       position: newExtent,
       expandSelection: expand,
       changeType: _selectionChangeTypeForPush(expand: expand),
     );
-
+    final now = composer.selection;
+    if (now != null && goalX != null) {
+      _verticalGoals[composer] = (selection: now, x: goalX);
+    }
     return true;
+  }
+
+  /// Where [component]'s own coordinates start in the document's.
+  Offset? _componentOrigin(DocumentLayout layout, DocumentComponent component, String nodeId) {
+    final start = component.getBeginningPosition();
+    final inDocument = layout.getRectForPosition(DocumentPosition(nodeId: nodeId, nodePosition: start));
+    if (inDocument == null) {
+      return null;
+    }
+    return inDocument.topLeft - component.getRectForPosition(start).topLeft;
   }
 
   /// Moves the [DocumentComposer]'s selection to the nearest node to [startingNode],
