@@ -25,6 +25,7 @@ import "package:super_editor/src/default_editor/document_gestures_touch_ios.dart
 import "package:super_editor/src/default_editor/document_hardware_keyboard/document_input_keyboard.dart";
 import "package:super_editor/src/default_editor/document_ime/document_input_ime.dart";
 import "package:super_editor/src/default_editor/document_scrollable.dart";
+import "package:super_editor/src/default_editor/document_semantics.dart";
 import "package:super_editor/src/default_editor/horizontal_rule.dart";
 import "package:super_editor/src/default_editor/image.dart";
 import "package:super_editor/src/default_editor/layout_single_column/_styler_composing_region.dart";
@@ -127,6 +128,7 @@ class SuperEditor extends StatefulWidget {
     this.isImeConnected,
     this.keyboardActions,
     this.selectorHandlers,
+    this.nodeSemanticsLabeler = defaultDocumentNodeSemanticsLabeler,
     this.gestureMode,
     this.contentTapDelegateFactories = const [superEditorLaunchLinkTapHandlerFactory],
     this.selectionLayerLinks,
@@ -346,6 +348,13 @@ class SuperEditor extends StatefulWidget {
   /// The IME reports selectors as unique `String`s, therefore selector handlers are
   /// defined as a mapping from selector names to handler functions.
   final Map<String, SuperEditorSelectorHandler>? selectorHandlers;
+
+  /// Describes each node of the document to screen readers, beyond the node's own text,
+  /// e.g., a list item's number, or whether a task is complete.
+  ///
+  /// The editor is described to screen readers as one multiline text field
+  /// ([SuperEditorSemantics]).
+  final DocumentNodeSemanticsLabeler nodeSemanticsLabeler;
 
   /// Shows, hides, and positions a floating toolbar and magnifier.
   @Deprecated(
@@ -783,7 +792,7 @@ class SuperEditorState extends State<SuperEditor> {
               documentLayoutLink: _documentLayoutLink,
               documentLayoutKey: _docLayoutKey,
               viewportDecorationBuilder: _buildPlatformSpecificViewportDecorations,
-              textInputBuilder: _buildTextInputSystem,
+              textInputBuilder: _buildTextInputSystemWithSemantics,
               gestureBuilder: _buildGestureInteractor,
               scrollController: _scrollController,
               autoScrollController: _autoScrollController,
@@ -854,6 +863,23 @@ class SuperEditorState extends State<SuperEditor> {
           child: child,
         );
     }
+  }
+
+  /// Builds the text input system around the document, which is described to screen
+  /// readers as one text field.
+  Widget _buildTextInputSystemWithSemantics(
+    BuildContext context, {
+    required Widget child,
+  }) {
+    return _buildTextInputSystem(
+      context,
+      child: SuperEditorSemantics(
+        editContext: editContext,
+        focusNode: _focusNode,
+        labeler: widget.nodeSemanticsLabeler,
+        sliver: child,
+      ),
+    );
   }
 
   /// Builds the widget tree that applies user input, e.g., key

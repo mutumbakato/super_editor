@@ -1688,6 +1688,15 @@ class CommonEditorOperations {
     return true;
   }
 
+  Future<void> _pasteWith(EditorClipboard clipboard) async {
+    final content = (await Clipboard.getData("text/plain"))?.text ?? "";
+    if (content.isEmpty || composer.selection == null) {
+      return;
+    }
+
+    clipboard.paste(editor, content);
+  }
+
   Future<void> _paste({
     required Document document,
     required Editor editor,
@@ -2303,10 +2312,7 @@ class CommonEditorOperations {
   /// Serializes the current selection to plain text, and adds it to the
   /// clipboard.
   void copy() {
-    final textToCopy = _textInSelection(
-      document: document,
-      documentSelection: composer.selection!,
-    );
+    final textToCopy = _clipboardText(composer.selection!);
     // TODO: figure out a general approach for asynchronous behaviors that
     //       need to be carried out in response to user input.
     unawaited(_saveToClipboard(textToCopy));
@@ -2315,10 +2321,7 @@ class CommonEditorOperations {
   /// Serializes the current selection to plain text, adds it to the
   /// clipboard, and then deletes the selected content.
   void cut() {
-    final textToCut = _textInSelection(
-      document: document,
-      documentSelection: composer.selection!,
-    );
+    final textToCut = _clipboardText(composer.selection!);
     // TODO: figure out a general approach for asynchronous behaviors that
     //       need to be carried out in response to user input.
     unawaited(_saveToClipboard(textToCut));
@@ -2328,6 +2331,16 @@ class CommonEditorOperations {
 
   Future<void> _saveToClipboard(String text) {
     return Clipboard.setData(ClipboardData(text: text));
+  }
+
+  /// The app's own clipboard behavior, if it put one in the [Editor]'s context.
+  EditorClipboard? get _appClipboard => editor.context.findMaybe<EditorClipboard>(EditorClipboard.key);
+
+  /// The text that a copy or cut of [selection] puts on the clipboard: the app's own
+  /// serialization, when it has an [EditorClipboard], otherwise plain text.
+  String _clipboardText(DocumentSelection selection) {
+    return _appClipboard?.copy(document, selection) ??
+        _textInSelection(document: document, documentSelection: selection);
   }
 
   String _textInSelection({
@@ -2393,6 +2406,13 @@ class CommonEditorOperations {
   /// moves the caret, it's possible that the clipboard content will be pasted
   /// at the wrong spot.
   void paste() {
+    final appClipboard = _appClipboard;
+    if (appClipboard != null) {
+      // The app pastes its own way, the selected content included.
+      unawaited(_pasteWith(appClipboard));
+      return;
+    }
+
     DocumentPosition? pastePosition = composer.selection!.extent;
 
     // Start a transaction so that we can capture both the initial deletion behavior,
@@ -2442,6 +2462,24 @@ class CommonEditorOperations {
     composer.preferences.toggleStyles(attributions);
     return true;
   }
+}
+
+/// An app's own way to copy a document's content and to paste into it, e.g., as
+/// Markdown.
+///
+/// Put one in the [Editor]'s `editables` under [EditorClipboard.key]. Every copy, cut,
+/// and paste that goes through [CommonEditorOperations] then uses it: the keyboard
+/// shortcuts, the mobile toolbars, and the actions offered to screen readers.
+abstract class EditorClipboard with Editable {
+  /// The key of an [EditorClipboard] in an [Editor]'s context.
+  static const key = "clipboard";
+
+  /// Returns the text to put on the clipboard for the [selection] in the [document].
+  String copy(Document document, DocumentSelection selection);
+
+  /// Puts the [text], which was read from the clipboard, in place of the [editor]'s
+  /// selection, in one transaction.
+  void paste(Editor editor, String text);
 }
 
 class PasteEditorRequest implements EditRequest {
